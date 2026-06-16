@@ -37,7 +37,12 @@ UINT BytesRead;
 
 /* Private define ------------------------------------------------------------*/
 /* USER CODE BEGIN PD */
-
+void Force_Erase_Sector5(void);
+void Process_USB_And_Flash_Directly(void);
+void Parse_And_Program_Hex();
+uint8_t Hex_Char_To_Nibble(char c);
+uint8_t Parse_Hex_Byte(uint8_t **ptr);
+void Jump_To_Sector5(void);
 /* USER CODE END PD */
 
 /* Private macro -------------------------------------------------------------*/
@@ -105,7 +110,10 @@ int main(void)
   if (HAL_GPIO_ReadPin(B1_GPIO_Port, B1_Pin) == GPIO_PIN_RESET) {
 
         Force_Erase_Sector5();
-
+        while(1) {
+                    HAL_GPIO_TogglePin(LD2_GPIO_Port, LD2_Pin);
+                    HAL_Delay(100);
+                }
         // Flash an indicator pattern or hold here.
         // Halting prevents jumping into an intentionally blank, erased memory canvas.
         while(1);
@@ -136,6 +144,14 @@ int main(void)
   }
   if (usb_detected) {
         Process_USB_And_Flash_Directly();
+        for (int pattern_loop = 0; pattern_loop < 4; pattern_loop++) {
+				for (int i = 0; i < 6; i++) { // 6 toggles = 3 full blinks
+					HAL_GPIO_TogglePin(LD2_GPIO_Port, LD2_Pin);
+					HAL_Delay(50);
+				}
+				HAL_GPIO_WritePin(LD2_GPIO_Port, LD2_Pin, GPIO_PIN_RESET);
+				HAL_Delay(400); // Pause between bursts
+			}
   }
 
   SysTick->CTRL = 0;
@@ -292,92 +308,156 @@ void Force_Erase_Sector5(void) {
 /**
   * @brief  Mounts USB drive and directly parses/flashes the HEX file without erasing.
   */
+char LineBuffer[128];
+
+char LineBuffer[128]; // Small, efficient buffer to hold one Intel HEX text line at a time
+
+/**
+  * @brief  Streams the HEX file line-by-line from USB and programs it byte-by-byte into Sector 5.
+  * @note   Per your requirement, NO sector erase operations are performed here.
+  */
 void Process_USB_And_Flash_Directly(void) {
+    // 1. Mount the USB drive (Force mount = 1)
     if (f_mount(&USBH_FatFs, USBHPath, 1) == FR_OK) {
-        if (f_open(&MyFile, "FIRMWARE.HEX", FA_READ) == FR_OK) {
-            UINT total_size = f_size(&MyFile);
 
-            if (total_size <= sizeof(FileBuffer)) {
-                if (f_read(&MyFile, FileBuffer, total_size, &BytesRead) == FR_OK) {
+        // 2. Open the target firmware file
+        if (f_open(&MyFile, "led_sector2.hex", FA_READ) == FR_OK) {
 
-                    HAL_FLASH_Unlock();
+            HAL_FLASH_Unlock();
 
-                    // Disable interrupts to insulate internal programming step delays
-                    __disable_irq();
+            uint32_t extended_linear_address = 0x00000000;
 
-                    // Parse ASCII records and program directly into Sector 5 memory space
-                    Parse_And_Program_Hex(FileBuffer, BytesRead);
+            // 3. Stream line-by-line from the USB drive until the end of the file
+            while (f_gets(LineBuffer, sizeof(LineBuffer), &MyFile) != NULL) {
+                char *ptr = LineBuffer;
 
-                    __enable_irq();
-                    HAL_FLASH_Lock();
+                // Skip any leading whitespace or garbage characters until the colon marker is found
+                while (*ptr && *ptr != ':') {
+                    ptr++;
+                }
+
+                // If a valid Intel HEX record marker is found
+                if (*ptr == ':') {
+                    ptr++; // Move pointer past ':'
+
+                    uint8_t byte_count  = Parse_Hex_Byte((uint8_t**)&ptr);
+                    uint16_t offset     = ((uint16_t)Parse_Hex_Byte((uint8_t**)&ptr) << 8) |
+                                           Parse_Hex_Byte((uint8_t**)&ptr);
+                    uint8_t record_type = Parse_Hex_Byte((uint8_t**)&ptr);
+
+                    // Record Type 04: Extended Linear Address (Defines upper 16-bits of destination address)
+                    if (record_type == 0x04) {
+                        extended_linear_address = ((uint32_t)Parse_Hex_Byte((uint8_t**)&ptr) << 24) |
+                                                  ((uint32_t)Parse_Hex_Byte((uint8_t**)&ptr) << 16);
+                    }
+                    // Record Type 00: Data Record
+                    else if (record_type == 0x00) {
+                        uint32_t absolute_address = extended_linear_address + offset;
+
+                        // Hardware Protection: Only write if the address falls within Sector 5 (0x08020000) or above
+                        if (absolute_address >= SECTOR5_START_ADDR) {
+
+                            __disable_irq(); // Isolate critical flash write timing windows
+
+                            // Process and flash each byte linearly
+                            for (uint8_t i = 0; i < byte_count; i++) {
+                                uint8_t data_byte = Parse_Hex_Byte((uint8_t**)&ptr);
+
+                                // FIX: Programming byte-by-byte completely prevents Flash Alignment Errors (PGAERR)
+                                // regardless of how your compiler packs or aligns odd-numbered bytes.
+                                HAL_FLASH_Program(FLASH_TYPEPROGRAM_BYTE, absolute_address + i, data_byte);
+                            }
+
+                            __enable_irq(); // Re-enable interrupts after the line is processed
+                        }
+                    }
+                    // Record Type 01: End of File Record
+                    else if (record_type == 0x01) {
+                        break;
+                    }
                 }
             }
+
+            HAL_FLASH_Lock();
             f_close(&MyFile);
         }
     }
-    f_mount(NULL, USBHPath, 0);
+    f_mount(NULL, USBHPath, 0); // Clean up the mount resource completely
 }
 
-uint8_t Hex_Char_To_Nibble(char c) {
-    if (c >= '0' && c <= '9') return c - '0';
-    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
-    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
-    return 0;
-}
-
-uint8_t Parse_Hex_Byte(uint8_t **ptr) {
-    uint8_t high = Hex_Char_To_Nibble((*ptr)[0]);
-    uint8_t low  = Hex_Char_To_Nibble((*ptr)[1]);
-    *ptr += 2;
-    return (high << 4) | low;
-}
-
-void Parse_And_Program_Hex(uint8_t *hex_buffer, uint32_t size) {
-    uint8_t *ptr = hex_buffer;
-    uint8_t *end = hex_buffer + size;
+void Parse_And_Program_Hex_Streaming(void) {
     uint32_t extended_linear_address = 0x00000000;
 
-    while (ptr < end) {
-        if (*ptr == ':') {
+    // Stream the HEX file line-by-line from USB until EOF
+    while (f_gets(LineBuffer, sizeof(LineBuffer), &MyFile) != NULL) {
+        char *ptr = LineBuffer;
+
+        // Skip any leading whitespace or garbage characters until the colon is found
+        while (*ptr && *ptr != ':') {
             ptr++;
+        }
 
-            uint8_t byte_count  = Parse_Hex_Byte(&ptr);
-            uint16_t offset     = ((uint16_t)Parse_Hex_Byte(&ptr) << 8) | Parse_Hex_Byte(&ptr);
-            uint8_t record_type = Parse_Hex_Byte(&ptr);
+        if (*ptr == ':') {
+            ptr++; // Step past ':'
 
+            uint8_t byte_count  = Parse_Hex_Byte((uint8_t**)&ptr);
+            uint16_t offset     = ((uint16_t)Parse_Hex_Byte((uint8_t**)&ptr) << 8) |
+                                           Parse_Hex_Byte((uint8_t**)&ptr);
+            uint8_t record_type = Parse_Hex_Byte((uint8_t**)&ptr);
+
+            // Record Type 04: Extended Linear Address (Upper 16-bits of target address)
             if (record_type == 0x04) {
-                extended_linear_address = ((uint32_t)Parse_Hex_Byte(&ptr) << 24) |
-                                          ((uint32_t)Parse_Hex_Byte(&ptr) << 16);
-                ptr += 2;
+                extended_linear_address = ((uint32_t)Parse_Hex_Byte((uint8_t**)&ptr) << 24) |
+                                          ((uint32_t)Parse_Hex_Byte((uint8_t**)&ptr) << 16);
             }
+            // Record Type 00: Data Record
             else if (record_type == 0x00) {
                 uint32_t absolute_address = extended_linear_address + offset;
 
+                // Ensure data belongs strictly inside your Sector 5 layout or higher
                 if (absolute_address >= SECTOR5_START_ADDR) {
-                    for (uint8_t i = 0; i < byte_count; i += 4) {
-                        uint32_t word_to_program = 0;
 
-                        word_to_program |= (uint32_t)Parse_Hex_Byte(&ptr) << 0;
-                        word_to_program |= (uint32_t)Parse_Hex_Byte(&ptr) << 8;
-                        word_to_program |= (uint32_t)Parse_Hex_Byte(&ptr) << 16;
-                        word_to_program |= (uint32_t)Parse_Hex_Byte(&ptr) << 24;
+                    __disable_irq(); // Isolate critical flash write latency
 
-                        HAL_FLASH_Program(FLASH_TYPEPROGRAM_WORD, absolute_address + i, word_to_program);
+                    for (uint8_t i = 0; i < byte_count; i++) {
+                        uint8_t data_byte = Parse_Hex_Byte((uint8_t**)&ptr);
+
+                        // FIX: Flash byte-by-byte to handle arbitrary data record sizes safely
+                        HAL_FLASH_Program(FLASH_TYPEPROGRAM_BYTE, absolute_address + i, data_byte);
                     }
-                    ptr += 2;
-                } else {
-                    ptr += (byte_count * 2) + 2;
+
+                    __enable_irq();
                 }
             }
+            // Record Type 01: End of File
             else if (record_type == 0x01) {
                 break;
-            } else {
-                ptr += (byte_count * 2) + 2;
             }
-        } else {
-            ptr++;
         }
     }
+}
+uint8_t Parse_Hex_Byte(uint8_t **ptr) {
+    uint8_t high = Hex_Char_To_Nibble((*ptr)[0]);
+    uint8_t low  = Hex_Char_To_Nibble((*ptr)[1]);
+    *ptr += 2; // Increments position context reliably by two string spaces
+    return (high << 4) | low;
+}
+
+uint8_t Hex_Char_To_Nibble(char c) {
+    // If the character is a digit '0' through '9'
+    if (c >= '0' && c <= '9') {
+        return c - '0';
+    }
+    // If the character is uppercase 'A' through 'F'
+    if (c >= 'A' && c <= 'F') {
+        return c - 'A' + 10;
+    }
+    // If the character is lowercase 'a' through 'f'
+    if (c >= 'a' && c <= 'f') {
+        return c - 'a' + 10;
+    }
+    // Return 0 as a fallback for invalid non-hex characters
+    return 0;
 }
 
 /* USER CODE BEGIN 4 */
